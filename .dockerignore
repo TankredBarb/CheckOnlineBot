@@ -1,0 +1,10 @@
+.git
+.gitignore
+.github
+.env
+.env.*
+build
+build*
+deploy
+.qtcreator
+*.user*

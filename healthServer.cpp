@@ -23,22 +23,38 @@ void HealthServer::incomingConnection(qintptr socketDescriptor)
     connect(socket, &QTcpSocket::readyRead, this, [this, socket, peerAddress]() {
         // Read incoming request (basic log)
         QByteArray request = socket->readAll();
-        if (request.contains("GET"))
+        const bool isHead = request.startsWith("HEAD ");
+        if (request.startsWith("GET ") || isHead)
         {
-            qDebug() << QString("[%1] [Health] GET request from %2")
+            const QString method = isHead ? "HEAD" : "GET";
+            qDebug() << QString("[%1] [Health] %2 request from %3")
                         .arg(QDateTime::currentDateTime().toString("HH:mm:ss"))
+                        .arg(method)
                         .arg(peerAddress);
         }
 
-        // Standard HTTP 200 OK response
-        socket->write("HTTP/1.1 200 OK\r\n"
-                      "Content-Type: text/plain\r\n"
-                      "Content-Length: 2\r\n"
-                      "Server: CheckOnlineBot-Health\r\n"
-                      "Connection: close\r\n"
-                      "\r\n"
-                      "OK");
-        
+        if (isHead)
+        {
+            // Standard HTTP 200 OK response without body for HEAD probes
+            socket->write("HTTP/1.1 200 OK\r\n"
+                          "Content-Type: text/plain\r\n"
+                          "Content-Length: 0\r\n"
+                          "Server: CheckOnlineBot-Health\r\n"
+                          "Connection: close\r\n"
+                          "\r\n");
+        }
+        else
+        {
+            // Standard HTTP 200 OK response
+            socket->write("HTTP/1.1 200 OK\r\n"
+                          "Content-Type: text/plain\r\n"
+                          "Content-Length: 2\r\n"
+                          "Server: CheckOnlineBot-Health\r\n"
+                          "Connection: close\r\n"
+                          "\r\n"
+                          "OK");
+        }
+
         socket->disconnectFromHost();
     });
 

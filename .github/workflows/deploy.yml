@@ -1,0 +1,62 @@
+name: Build and Deploy CheckOnlineBot
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ qt6-base-dev
+
+      - name: Configure and build (Release, text-only)
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DUSE_GUI_CHARTS=OFF
+          cmake --build build --parallel
+
+      - name: Deploy binary to VM over SSH
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${SSH_HOST}" || -z "${SSH_USER}" || -z "${SSH_PRIVATE_KEY}" ]]; then
+            echo "::notice::SSH_HOST, SSH_USER, or SSH_PRIVATE_KEY secret is not configured; skipping deployment step."
+            exit 0
+          fi
+
+          PORT="${SSH_PORT:-22}"
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+
+          cleanup() {
+            rm -f ~/.ssh/deploy_key
+          }
+          trap cleanup EXIT
+
+          printf '%s\n' "${SSH_PRIVATE_KEY}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+
+          ssh-keyscan -p "${PORT}" -H "${SSH_HOST}" >> ~/.ssh/known_hosts 2>/dev/null
+
+          scp -i ~/.ssh/deploy_key -P "${PORT}" -o StrictHostKeyChecking=yes \
+            build/CheckOnlineBot "${SSH_USER}@${SSH_HOST}:/opt/checkonlinebot/CheckOnlineBot.new"
+
+          ssh -i ~/.ssh/deploy_key -p "${PORT}" -o StrictHostKeyChecking=yes "${SSH_USER}@${SSH_HOST}" \
+            "chmod 750 /opt/checkonlinebot/CheckOnlineBot.new && \
+             mv -f /opt/checkonlinebot/CheckOnlineBot.new /opt/checkonlinebot/CheckOnlineBot && \
+             sudo /usr/bin/systemctl restart checkonlinebot && \
+             sleep 2 && \
+             sudo /usr/bin/systemctl is-active --quiet checkonlinebot"
