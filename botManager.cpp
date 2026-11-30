@@ -4,6 +4,8 @@
 #include <QTimeZone>
 #include <QJsonArray>
 #include <QRegularExpression>
+#include <algorithm>
+#include <cmath>
 
 // [+] Conditional GUI includes
 #ifdef USE_GUI_CHARTS
@@ -12,6 +14,110 @@
 #include <QPainterPath>
 #include <QBuffer>
 #endif
+
+namespace
+{
+    // Format integer player counts with non-breaking spaces to prevent wrapping mid-number
+    QString formatCount(int val)
+    {
+        if (val < 0)
+            return QStringLiteral("<code>N/A</code>");
+        QString s = QString::number(val);
+        for (int i = s.length() - 3; i > 0; i -= 3)
+            s.insert(i, QStringLiteral("\u00A0"));
+        return QStringLiteral("<code>") + s + QStringLiteral("</code>");
+    }
+
+    QString formatPct(double pct)
+    {
+        return QStringLiteral("<code>") + QString::number(pct, 'f', 1) + QStringLiteral("%</code>");
+    }
+
+    QString formatKyivOffset(const QDateTime& utcTime, const QTimeZone& tz)
+    {
+        const int offsetHours = utcTime.toTimeZone(tz).offsetFromUtc() / 3600;
+        return offsetHours >= 0
+            ? QStringLiteral("UTC+%1").arg(offsetHours)
+            : QStringLiteral("UTC%1").arg(offsetHours);
+    }
+
+    // Hamilton (largest-remainder) apportionment so bar blocks always sum exactly to totalBlocks
+    QMap<PlatformCategory, int> allocateBlocks(const QMap<PlatformCategory, int>& stats,
+                                               const QList<PlatformCategory>& order,
+                                               int totalPlayers,
+                                               int totalBlocks)
+    {
+        QMap<PlatformCategory, int> blocks;
+        if (totalPlayers <= 0 || totalBlocks <= 0)
+            return blocks;
+
+        struct RemainderEntry
+        {
+            PlatformCategory cat;
+            int orderIdx = 0;
+            double remainder = 0.0;
+        };
+
+        QList<RemainderEntry> entries;
+        int assigned = 0;
+
+        for (int i = 0; i < order.size(); ++i)
+        {
+            const PlatformCategory cat = order[i];
+            const int players = stats.value(cat, 0);
+            if (players <= 0)
+                continue;
+
+            const double exact = (static_cast<double>(players) * totalBlocks) / totalPlayers;
+            const int base = static_cast<int>(std::floor(exact));
+            blocks[cat] = base;
+            assigned += base;
+            entries.append({cat, i, exact - base});
+        }
+
+        std::stable_sort(entries.begin(), entries.end(), [](const RemainderEntry& a, const RemainderEntry& b) {
+            if (a.remainder != b.remainder)
+                return a.remainder > b.remainder;
+            return a.orderIdx < b.orderIdx;
+        });
+
+        int remaining = totalBlocks - assigned;
+        for (int i = 0; i < entries.size() && remaining > 0; ++i)
+        {
+            blocks[entries[i].cat] += 1;
+            --remaining;
+        }
+
+        // Keep any active platform with >= 1.0% share visible by borrowing 1 block from the largest
+        for (const PlatformCategory cat : order)
+        {
+            const int players = stats.value(cat, 0);
+            if (players <= 0)
+                continue;
+            const double pct = (static_cast<double>(players) * 100.0) / totalPlayers;
+            if (pct >= 1.0 && blocks.value(cat, 0) == 0)
+            {
+                PlatformCategory donor = cat;
+                int maxBlocks = 1;
+                for (const PlatformCategory candidate : order)
+                {
+                    if (blocks.value(candidate, 0) > maxBlocks)
+                    {
+                        maxBlocks = blocks.value(candidate, 0);
+                        donor = candidate;
+                    }
+                }
+                if (donor != cat)
+                {
+                    blocks[donor] -= 1;
+                    blocks[cat] = 1;
+                }
+            }
+        }
+
+        return blocks;
+    }
+}
 
 // ==================== CONSTRUCTOR & LIFECYCLE ====================
 
@@ -75,7 +181,7 @@ void BotManager::onNewMessage(const TgMessage& msg)
          cmd == "/short" || cmd.startsWith("/short@") ||
          cmd == "/uptime" || cmd.startsWith("/uptime@") ||
          cmd == "/platforms" || cmd.startsWith("/platforms@") ||
-         cmd == "/start");
+         cmd == "/start" || cmd.startsWith("/start@"));
 
     if (isBotCommand)
     {
@@ -130,15 +236,15 @@ void BotManager::onNewMessage(const TgMessage& msg)
         ctx.type = RequestContext::RequestType::PlatformDistribution;
         fetchAndBroadcast(ctx);
     }
-    else if (cmd == "/start")
+    else if (cmd == "/start" || cmd.startsWith("/start@"))
     {
         m_tg->sendMessage(msg.chatId,
-            "🤖 <b>Steam Destiny Stats Bot</b>\n\n"
-            "Команды:\n"
-            "/playercount — Полный отчет по онлайну\n"
-            "/short — Краткий отчет по онлайну\n"
-            "/platforms — Распределение игроков по платформам\n"
-            "/uptime — Время работы бота",
+            "🤖 <b>BUNGIE ONLINE BOT</b>\n"
+            "<i>Онлайн Destiny 2 и Marathon</i>\n\n"
+            "<blockquote>/playercount — полный отчёт\n"
+            "/short — краткий онлайн Steam\n"
+            "/platforms — платформы Destiny 2\n"
+            "/uptime — статус и аптайм бота</blockquote>",
             msg.messageThreadId);
     }
 }
@@ -353,20 +459,18 @@ void BotManager::sendUptimeReport(int requestId)
         QString uptimeStr = m_uptime.toString();
         QDateTime start = m_uptime.startTime();
         QTimeZone tz(Config::KYIV_TIMEZONE.toUtf8());
-        QString localStart = start.toTimeZone(tz).toString("HH:mm • dd.MM.yyyy");
+        QString localStart = start.toTimeZone(tz).toString("HH:mm · dd.MM.yyyy");
         QString hostInfo = QString("%1 %2 %3").arg(QSysInfo::prettyProductName()).arg(QSysInfo::buildAbi()).arg(QSysInfo::kernelType());
-
-        const QString separator = "━━━━━━━━━━━━━━━━━━━━";
+        QString offsetStr = formatKyivOffset(QDateTime::currentDateTimeUtc(), tz);
 
         QString reply = QString(
-            "⏱ <b>СТАТУС: UPTIME</b>\n"
-            "%1\n"
-            "🕐 Работает: <b>%2</b>\n"
-            "📅 Запуск: <code>%3</code>\n"
-            "🖥 Хост: <code>%4</code>\n"
-            "%5\n"
-            "<i>Все данные по (UTC&#43;3)</i>"
-        ).arg(separator).arg(uptimeStr).arg(localStart).arg(hostInfo).arg(separator);
+            "⏱ <b>СТАТУС БОТА</b>\n\n"
+            "<blockquote>🕐 Работает: <b>%1</b>\n"
+            "📅 Запуск: <code>%2</code>\n"
+            "🖥 Хост:\n"
+            "<code>%3</code></blockquote>\n\n"
+            "<i>🕒 Часовой пояс: Киев (%4)</i>"
+        ).arg(uptimeStr, localStart, hostInfo.toHtmlEscaped(), offsetStr);
 
         m_tg->sendMessage(ctx.chatId, reply, ctx.topicId);
         qDebug() << "[BotManager] Uptime sent for request" << requestId;
@@ -435,139 +539,125 @@ void BotManager::sendShortReport(int requestId)
 QString BotManager::formatReport(const QMap<int, int>& steamData, const QString& steamError,
                                  int destinyAllPlatforms, const QString& popError)
 {
-    // Helper to format numbers with spaces and wrap in <code> for monospaced look
-    auto fmt = [](int val) -> QString {
-        if (val < 0) return "<code>N/A</code>";
-        QString s = QString::number(val);
-        for (int i = s.length() - 3; i > 0; i -= 3)
-            s.insert(i, " ");
-        return "<code>" + s + "</code>";
-    };
-
-    const QString d2Link = "https://store.steampowered.com/app/1085660";
-    const QString marLink = "https://store.steampowered.com/app/3065800";
-
     QTimeZone tz(Config::KYIV_TIMEZONE.toUtf8());
-    QString timeStr = QDateTime::currentDateTimeUtc().toTimeZone(tz).toString("HH:mm • dd.MM.yyyy");
+    QString timeStr = QDateTime::currentDateTimeUtc().toTimeZone(tz).toString("HH:mm · dd.MM.yyyy");
 
     bool isRecentReset = isDestiny2ResetRecent();
-    QString resetNote = isRecentReset ? "\n🔴 <b>Внимание:</b> Недавно был рисет!" : "";
+    QString resetNote = isRecentReset ? "\n🔴 <b>Внимание:</b> недавно был рисет!" : "";
 
     QString d2Section;
     if (!steamError.isEmpty() && !popError.isEmpty())
     {
         d2Section = QString(
-            "🎮 <b>DESTINY 2</b>\n"
+            "<blockquote>🎮 <b>DESTINY 2</b>\n"
             "🔴 <b>Данные недоступны</b>\n"
-            "<i>Ошибка API: %1</i>"
-        ).arg(steamError);
+            "<i>Ошибка API: %1</i></blockquote>"
+        ).arg(steamError.toHtmlEscaped());
     }
     else
     {
-        d2Section = QString("🎮 <b>DESTINY 2</b>\n");
-        
+        d2Section = QStringLiteral("<blockquote>🎮 <b>DESTINY 2</b>\n");
+
         if (steamError.isEmpty())
         {
-            d2Section += QString("├─ 💻 Steam Live: %1\n").arg(fmt(steamData.value(Config::DESTINY_ID, -1)));
+            d2Section += QString("• Steam Live: %1\n").arg(formatCount(steamData.value(Config::DESTINY_ID, -1)));
         }
         else
         {
-            d2Section += "├─ 💻 Steam Live: <code>Error</code>\n";
+            d2Section += QStringLiteral("• Steam Live: <code>Error</code>\n");
         }
 
         if (popError.isEmpty() && destinyAllPlatforms >= 0)
         {
-            d2Section += QString("└─ 🌍 Global 24h: ~%1\n").arg(fmt(destinyAllPlatforms));
-            d2Section += "   <i>(PS, Xbox, PC, Epic)</i>";
+            d2Section += QString("• Global 24h: ~%1\n").arg(formatCount(destinyAllPlatforms));
+            d2Section += QStringLiteral("<i>PS · Xbox · PC · Epic</i>");
         }
         else
         {
-            d2Section += "└─ 🌍 Global 24h: <code>N/A</code>";
+            d2Section += QStringLiteral("• Global 24h: <code>N/A</code>");
         }
-        
+
         d2Section += resetNote;
+        d2Section += QStringLiteral("</blockquote>");
     }
 
     QString marSection;
     if (steamError.isEmpty())
     {
-        marSection = QString(
-            "🌌 <b>MARATHON</b>\n"
-            "└─ 💻 Steam Live: %1"
-        ).arg(fmt(steamData.value(Config::MARATHON_ID, -1)));
+        constexpr double MARATHON_STEAM_SHARE = 0.70;
+        const int marSteam = steamData.value(Config::MARATHON_ID, -1);
+        if (marSteam >= 0)
+        {
+            const int marEstimatedTotal = qRound(marSteam / MARATHON_STEAM_SHARE);
+            marSection = QString(
+                "<blockquote>🌌 <b>MARATHON</b>\n"
+                "• Steam Live: %1\n"
+                "• Global Live: ~%2\n"
+                "<i>Грубая оценка (Steam ≈ 70%)</i></blockquote>"
+            ).arg(formatCount(marSteam), formatCount(marEstimatedTotal));
+        }
+        else
+        {
+            marSection = QStringLiteral(
+                "<blockquote>🌌 <b>MARATHON</b>\n"
+                "• Steam Live: <code>N/A</code>\n"
+                "• Global Live: <code>N/A</code></blockquote>"
+            );
+        }
     }
     else
     {
-        marSection = "🌌 <b>MARATHON</b>\n└─ 💻 Steam Live: <code>Error</code>";
+        marSection = QStringLiteral(
+            "<blockquote>🌌 <b>MARATHON</b>\n"
+            "• Steam Live: <code>Error</code></blockquote>"
+        );
     }
 
-    const QString separator = "━━━━━━━━━━━━━━━━━━━━";
-
     return QString(
-        "📊 <b>СВОДКА: ОНЛАЙН BUNGIE</b>\n"
-        "<i>Прямой эфир и суточные оценки</i>\n"
-        "\n%1\n"
-        "🕒 %2\n"
-        "🌐 <a href=\"%3\">Просмотр на Bungie.net</a>\n"
-        "\n%4\n"
-        "\n%5\n"
-        "\n%6\n"
-        "📈 <i>Глобальные данные: Popularity.report (24ч).</i>\n"
-        "⚠️ <i>Цифры примерные, не воспринимайте их буквально.</i>\n"
-        "⏱ <i>Кнопки ниже активны 5 минут.</i>"
-    ).arg(separator)
-     .arg(timeStr)
-     .arg(Config::BUNGIE_PREVIEW_URL)
-     .arg(d2Section)
-     .arg(marSection)
-     .arg(separator);
+        "📊 <b>ОНЛАЙН BUNGIE</b>\n"
+        "🕒 <code>%1</code> · <a href=\"%2\">Bungie.net</a>\n\n"
+        "%3\n\n"
+        "%4\n\n"
+        "<i>📈 Popularity.report (24ч)</i>\n"
+        "<i>⚠️ Данные оценочные, воспринимайте осторожно</i>\n"
+        "<i>⏱ Кнопки ниже активны 5 минут</i>"
+    ).arg(timeStr, Config::BUNGIE_PREVIEW_URL, d2Section, marSection);
 }
 
 QString BotManager::formatShortReport(const QMap<int, int>& steamData, const QString& steamError,
                                       int destinyAllPlatforms, const QString& popError)
 {
-    auto fmt = [](int val) -> QString {
-        if (val < 0) return "<code>N/A</code>";
-        QString s = QString::number(val);
-        for (int i = s.length() - 3; i > 0; i -= 3)
-            s.insert(i, " ");
-        return "<code>" + s + "</code>";
-    };
+    Q_UNUSED(destinyAllPlatforms);
+    Q_UNUSED(popError);
 
     QTimeZone tz(Config::KYIV_TIMEZONE.toUtf8());
     QString timeStr = QDateTime::currentDateTimeUtc().toTimeZone(tz).toString("HH:mm");
 
-    QString d2Online = steamError.isEmpty() ? fmt(steamData.value(Config::DESTINY_ID, -1)) : "<code>Error</code>";
-    QString marOnline = steamError.isEmpty() ? fmt(steamData.value(Config::MARATHON_ID, -1)) : "<code>Error</code>";
+    QString d2Online = steamError.isEmpty() ? formatCount(steamData.value(Config::DESTINY_ID, -1)) : "<code>Error</code>";
+    QString marOnline = steamError.isEmpty() ? formatCount(steamData.value(Config::MARATHON_ID, -1)) : "<code>Error</code>";
 
-    return QString("📊 <b>ОНЛАЙН</b> [<code>%1</code>]\n"
-                   "<b>D2</b>: %2 | <b>MAR</b>: %3")
-            .arg(timeStr)
-            .arg(d2Online)
-            .arg(marOnline);
+    return QString(
+        "⚡ <b>ОНЛАЙН STEAM</b> · <code>%1</code>\n"
+        "🎮 <b>D2:</b> %2 · 🌌 <b>MAR:</b> %3"
+    ).arg(timeStr, d2Online, marOnline);
 }
 
 QJsonObject BotManager::buildInlineKeyboard(int requestId)
 {
+    QJsonArray row;
+
+    QJsonObject platformsBtn;
+    platformsBtn["text"] = "📊 Платформы";
+    platformsBtn["callback_data"] = QString("platforms:%1").arg(requestId);
+    row.append(platformsBtn);
+
+    QJsonObject uptimeBtn;
+    uptimeBtn["text"] = "⏱ Аптайм";
+    uptimeBtn["callback_data"] = QString("uptime:%1").arg(requestId);
+    row.append(uptimeBtn);
+
     QJsonArray keyboardRows;
-
-    {
-        QJsonArray row;
-        QJsonObject btn;
-        btn["text"] = "⏱ Показать аптайм";
-        btn["callback_data"] = QString("uptime:%1").arg(requestId);
-        row.append(btn);
-        keyboardRows.append(row);
-    }
-
-    {
-        QJsonArray row;
-        QJsonObject btn;
-        btn["text"] = "📊 Платформы";
-        btn["callback_data"] = QString("platforms:%1").arg(requestId);
-        row.append(btn);
-        keyboardRows.append(row);
-    }
+    keyboardRows.append(row);
 
     QJsonObject replyMarkup;
     replyMarkup["inline_keyboard"] = keyboardRows;
@@ -657,14 +747,13 @@ void BotManager::sendPlatformReport(int requestId, const QMap<PlatformCategory, 
         buffer.close();
 
         QTimeZone tz(Config::KYIV_TIMEZONE.toUtf8());
-        QString timeStr = QDateTime::currentDateTimeUtc().toTimeZone(tz).toString("HH:mm • dd.MM.yyyy");
+        QString timeStr = QDateTime::currentDateTimeUtc().toTimeZone(tz).toString("HH:mm · dd.MM.yyyy");
 
-        // [+] UPDATED Caption with 30-day disclaimer
         QString caption = QString(
-            "📊 <b>РАСПРЕДЕЛЕНИЕ ПО ПЛАТФОРМАМ</b>\n"
-            "🕒 %1\n"
-            "<i>📈 Данные из Popularity.report — оценка за последние 30 дней.</i>\n"
-            "<i>⚠️ Цифры примерные, не воспринимайте их сверхбуквально.</i>"
+            "📊 <b>ПЛАТФОРМЫ · DESTINY 2</b>\n"
+            "🕒 <code>%1</code>\n"
+            "<i>📈 Popularity.report (30 дней) · ±5%</i>\n"
+            "<i>⚠️ Данные оценочные, воспринимайте осторожно</i>"
         ).arg(timeStr);
 
         m_tg->sendPhoto(ctx.chatId, pngData, caption, ctx.topicId);
@@ -923,21 +1012,23 @@ QString BotManager::generateTextPlatformReport(const QMap<PlatformCategory, int>
 QString BotManager::generateCompactPlatformReport(const QMap<PlatformCategory, int>& platformStats, int totalPlayers)
 {
     QTimeZone tz(Config::KYIV_TIMEZONE.toUtf8());
-    QString timeStr = QDateTime::currentDateTimeUtc().toTimeZone(tz).toString("HH:mm • dd.MM.yyyy");
+    QString timeStr = QDateTime::currentDateTimeUtc().toTimeZone(tz).toString("HH:mm · dd.MM.yyyy");
 
-    auto fmtPct = [](double pct) -> QString {
-        QString s = QString::number(pct, 'f', 1);
-        if (pct < 10.0) s = " " + s; // Simple padding for alignment
-        return "<code>" + s + "%</code>";
-    };
+    if (totalPlayers <= 0)
+    {
+        return QString(
+            "📊 <b>ПЛАТФОРМЫ · DESTINY 2</b>\n"
+            "🕒 <code>%1</code>\n\n"
+            "<blockquote>🔴 Данные временно недоступны</blockquote>"
+        ).arg(timeStr);
+    }
 
-    // Emojis for platforms
     const QMap<PlatformCategory, QString> platformIcons = {
-        {PlatformCategory::PlayStation,     "🟦"}, // Blue
-        {PlatformCategory::Xbox,            "🟩"}, // Green
-        {PlatformCategory::Steam,           "🟧"}, // Orange (better contrast with PS)
-        {PlatformCategory::EpicGamesStore,  "⬜"}, // White
-        {PlatformCategory::Stadia,          "💀"}  // RIP
+        {PlatformCategory::PlayStation,     "🟦"},
+        {PlatformCategory::Xbox,            "🟩"},
+        {PlatformCategory::Steam,           "🟧"},
+        {PlatformCategory::EpicGamesStore,  "⬜"},
+        {PlatformCategory::Stadia,          "💀"}
     };
 
     const QList<PlatformCategory> order = {
@@ -947,85 +1038,58 @@ QString BotManager::generateCompactPlatformReport(const QMap<PlatformCategory, i
         PlatformCategory::EpicGamesStore
     };
 
-    // 1. Calculate spectrum bar (Restored to 25 blocks for high impact)
-    const int SPECTRUM_BLOCKS = 25;
+    // 1. 10-block spectrum bar so it stays single-line on narrow mobile screens
+    constexpr int SPECTRUM_BLOCKS = 10;
+    const QMap<PlatformCategory, int> blockCounts = allocateBlocks(platformStats, order, totalPlayers, SPECTRUM_BLOCKS);
     QString spectrumBar;
-    int blocksUsed = 0;
-
     for (PlatformCategory cat : order)
     {
-        if (!platformStats.contains(cat) || platformStats[cat] <= 0) continue;
-        double pct = (platformStats[cat] * 100.0) / totalPlayers;
-        int blocks = qRound((pct / 100.0) * SPECTRUM_BLOCKS);
-        if (blocks == 0 && pct > 1.0) blocks = 1; 
-        
-        for (int i = 0; i < blocks && blocksUsed < SPECTRUM_BLOCKS; ++i)
-        {
+        const int blocks = blockCounts.value(cat, 0);
+        for (int i = 0; i < blocks; ++i)
             spectrumBar += platformIcons.value(cat);
-            blocksUsed++;
-        }
-    }
-    while (blocksUsed < SPECTRUM_BLOCKS)
-    {
-        spectrumBar += "⬛";
-        blocksUsed++;
     }
 
-    // 2. Build detailed list (Removed mini-bars for mobile fit)
-    QString detailLines;
+    // 2. Clean bullet list without proportional-font space alignment
+    QStringList detailList;
     for (PlatformCategory cat : order)
     {
         if (!platformStats.contains(cat) || platformStats[cat] <= 0) continue;
         double pct = (platformStats[cat] * 100.0) / totalPlayers;
-        
-        detailLines += QString("%1 %2 : %3\n")
-            .arg(platformIcons.value(cat))
-            .arg(platformCategoryToString(cat).leftJustified(12, ' '))
-            .arg(fmtPct(pct));
-    }
 
-    // 3. PC vs Consoles Duel
+        detailList << QString("%1 <b>%2</b> — %3")
+            .arg(platformIcons.value(cat))
+            .arg(platformCategoryToString(cat))
+            .arg(formatPct(pct));
+    }
+    const QString detailLines = detailList.join('\n');
+
+    // 3. Consoles vs PC duel (10 blocks)
     int consolePlayers = platformStats.value(PlatformCategory::PlayStation, 0) + platformStats.value(PlatformCategory::Xbox, 0);
     int pcPlayers = platformStats.value(PlatformCategory::Steam, 0) + platformStats.value(PlatformCategory::EpicGamesStore, 0);
     double consolePct = (consolePlayers * 100.0) / totalPlayers;
     double pcPct = (pcPlayers * 100.0) / totalPlayers;
 
-    const int DUEL_BLOCKS = 10;
+    constexpr int DUEL_BLOCKS = 10;
     int consoleDuelBlocks = qRound((consolePct / 100.0) * DUEL_BLOCKS);
     if (consoleDuelBlocks == 0 && consolePct > 0) consoleDuelBlocks = 1;
     if (consoleDuelBlocks == DUEL_BLOCKS && pcPct > 0) consoleDuelBlocks = DUEL_BLOCKS - 1;
-    
-    QString duelBar;
-    for (int i = 0; i < DUEL_BLOCKS; ++i) duelBar += (i < consoleDuelBlocks) ? "🟦" : "🟧";
 
-    const QString separator = "━━━━━━━━━━━━━━━━━━━━";
+    QString duelBar;
+    for (int i = 0; i < DUEL_BLOCKS; ++i)
+        duelBar += (i < consoleDuelBlocks) ? "🟦" : "🟧";
 
     return QString(
-        "📊 <b>РАСПРЕДЕЛЕНИЕ: DESTINY 2</b>\n"
-        "%1\n"
-        "🕒 %2\n"
-        "\n"
-        "<b>СПЕКТР ПЛАТФОРМ:</b>\n"
-        "%3\n"
-        "\n"
-        "<b>ДЕТАЛИЗАЦИЯ:</b>\n"
+        "📊 <b>ПЛАТФОРМЫ · DESTINY 2</b>\n"
+        "🕒 <code>%1</code>\n\n"
+        "<blockquote>%2\n"
+        "%3</blockquote>\n\n"
+        "<blockquote><b>Консоли vs ПК</b>\n"
         "%4\n"
-        "<b>ДУЭЛЬ: КОНСОЛИ VS ПК</b>\n"
-        "%5\n"
-        "🎮 Consoles : [%6]\n"
-        "💻 PC       : [%7]\n"
-        "\n"
-        "%8\n"
-        "<i>📈 Данные: Popularity.report (30 дней).</i>\n"
-        "⚠️ <i>Оценка примерная, погрешность ±5%.</i>"
-    ).arg(separator)
-     .arg(timeStr)
-     .arg(spectrumBar)
-     .arg(detailLines)
-     .arg(duelBar)
-     .arg(fmtPct(consolePct))
-     .arg(fmtPct(pcPct))
-     .arg(separator);
+        "🎮 <b>Консоли</b> — %5\n"
+        "💻 <b>ПК</b> — %6</blockquote>\n\n"
+        "<i>📈 Popularity.report (30 дней) · ±5%</i>\n"
+        "<i>⚠️ Данные оценочные, воспринимайте осторожно</i>"
+    ).arg(timeStr, spectrumBar, detailLines, duelBar, formatPct(consolePct), formatPct(pcPct));
 }
 
 
