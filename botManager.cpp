@@ -41,81 +41,32 @@ namespace
             : QStringLiteral("UTC%1").arg(offsetHours);
     }
 
-    // Hamilton (largest-remainder) apportionment so bar blocks always sum exactly to totalBlocks
-    QMap<PlatformCategory, int> allocateBlocks(const QMap<PlatformCategory, int>& stats,
-                                               const QList<PlatformCategory>& order,
-                                               int totalPlayers,
-                                               int totalBlocks)
+    // Monospace half-block progress bar wrapped in <code> for consistent width on mobile and desktop
+    QString formatProgressBar(double pct, int width = 20)
     {
-        QMap<PlatformCategory, int> blocks;
-        if (totalPlayers <= 0 || totalBlocks <= 0)
-            return blocks;
+        if (width <= 0)
+            return QStringLiteral("<code></code>");
 
-        struct RemainderEntry
-        {
-            PlatformCategory cat;
-            int orderIdx = 0;
-            double remainder = 0.0;
-        };
+        const double safePct = std::isfinite(pct) ? pct : 0.0;
+        const double clampedPct = std::clamp(safePct, 0.0, 100.0);
+        const int maxHalfSteps = width * 2;
+        int halfSteps = static_cast<int>(std::lround((clampedPct / 100.0) * maxHalfSteps));
+        if (clampedPct > 0.0 && halfSteps == 0)
+            halfSteps = 1;
+        halfSteps = std::clamp(halfSteps, 0, maxHalfSteps);
 
-        QList<RemainderEntry> entries;
-        int assigned = 0;
+        const int fullBlocks = halfSteps / 2;
+        const bool hasHalf = (halfSteps % 2) != 0;
+        const int emptyBlocks = width - fullBlocks - (hasHalf ? 1 : 0);
 
-        for (int i = 0; i < order.size(); ++i)
-        {
-            const PlatformCategory cat = order[i];
-            const int players = stats.value(cat, 0);
-            if (players <= 0)
-                continue;
+        QString bar;
+        bar.reserve(width);
+        bar.append(QStringLiteral("█").repeated(fullBlocks));
+        if (hasHalf)
+            bar.append(QStringLiteral("▌"));
+        bar.append(QStringLiteral("░").repeated(emptyBlocks));
 
-            const double exact = (static_cast<double>(players) * totalBlocks) / totalPlayers;
-            const int base = static_cast<int>(std::floor(exact));
-            blocks[cat] = base;
-            assigned += base;
-            entries.append({cat, i, exact - base});
-        }
-
-        std::stable_sort(entries.begin(), entries.end(), [](const RemainderEntry& a, const RemainderEntry& b) {
-            if (a.remainder != b.remainder)
-                return a.remainder > b.remainder;
-            return a.orderIdx < b.orderIdx;
-        });
-
-        int remaining = totalBlocks - assigned;
-        for (int i = 0; i < entries.size() && remaining > 0; ++i)
-        {
-            blocks[entries[i].cat] += 1;
-            --remaining;
-        }
-
-        // Keep any active platform with >= 1.0% share visible by borrowing 1 block from the largest
-        for (const PlatformCategory cat : order)
-        {
-            const int players = stats.value(cat, 0);
-            if (players <= 0)
-                continue;
-            const double pct = (static_cast<double>(players) * 100.0) / totalPlayers;
-            if (pct >= 1.0 && blocks.value(cat, 0) == 0)
-            {
-                PlatformCategory donor = cat;
-                int maxBlocks = 1;
-                for (const PlatformCategory candidate : order)
-                {
-                    if (blocks.value(candidate, 0) > maxBlocks)
-                    {
-                        maxBlocks = blocks.value(candidate, 0);
-                        donor = candidate;
-                    }
-                }
-                if (donor != cat)
-                {
-                    blocks[donor] -= 1;
-                    blocks[cat] = 1;
-                }
-            }
-        }
-
-        return blocks;
+        return QStringLiteral("<code>") + bar + QStringLiteral("</code>");
     }
 }
 
@@ -1014,14 +965,16 @@ QString BotManager::generateCompactPlatformReport(const QMap<PlatformCategory, i
     QTimeZone tz(Config::KYIV_TIMEZONE.toUtf8());
     QString timeStr = QDateTime::currentDateTimeUtc().toTimeZone(tz).toString("HH:mm · dd.MM.yyyy");
 
-    if (totalPlayers <= 0)
-    {
+    auto unavailableReport = [&timeStr]() {
         return QString(
             "📊 <b>ПЛАТФОРМЫ · DESTINY 2</b>\n"
             "🕒 <code>%1</code>\n\n"
             "<blockquote>🔴 Данные временно недоступны</blockquote>"
         ).arg(timeStr);
-    }
+    };
+
+    if (totalPlayers <= 0)
+        return unavailableReport();
 
     const QMap<PlatformCategory, QString> platformIcons = {
         {PlatformCategory::PlayStation,     "🟦"},
@@ -1038,58 +991,49 @@ QString BotManager::generateCompactPlatformReport(const QMap<PlatformCategory, i
         PlatformCategory::EpicGamesStore
     };
 
-    // 1. 10-block spectrum bar so it stays single-line on narrow mobile screens
-    constexpr int SPECTRUM_BLOCKS = 10;
-    const QMap<PlatformCategory, int> blockCounts = allocateBlocks(platformStats, order, totalPlayers, SPECTRUM_BLOCKS);
-    QString spectrumBar;
-    for (PlatformCategory cat : order)
-    {
-        const int blocks = blockCounts.value(cat, 0);
-        for (int i = 0; i < blocks; ++i)
-            spectrumBar += platformIcons.value(cat);
-    }
+    constexpr int BAR_WIDTH = 20;
 
-    // 2. Clean bullet list without proportional-font space alignment
+    // 1. Per-platform breakdown with individual monospace progress bars
     QStringList detailList;
     for (PlatformCategory cat : order)
     {
         if (!platformStats.contains(cat) || platformStats[cat] <= 0) continue;
         double pct = (platformStats[cat] * 100.0) / totalPlayers;
 
-        detailList << QString("%1 <b>%2</b> — %3")
-            .arg(platformIcons.value(cat))
-            .arg(platformCategoryToString(cat))
-            .arg(formatPct(pct));
+        detailList << QString("%1 <b>%2</b> — %3\n%4")
+            .arg(platformIcons.value(cat),
+                 platformCategoryToString(cat),
+                 formatPct(pct),
+                 formatProgressBar(pct, BAR_WIDTH));
     }
-    const QString detailLines = detailList.join('\n');
+    if (detailList.isEmpty())
+        return unavailableReport();
 
-    // 3. Consoles vs PC duel (10 blocks)
+    const QString detailLines = detailList.join(QStringLiteral("\n\n"));
+
+    // 2. Consoles vs PC comparison with matching 20-char progress bars
     int consolePlayers = platformStats.value(PlatformCategory::PlayStation, 0) + platformStats.value(PlatformCategory::Xbox, 0);
     int pcPlayers = platformStats.value(PlatformCategory::Steam, 0) + platformStats.value(PlatformCategory::EpicGamesStore, 0);
     double consolePct = (consolePlayers * 100.0) / totalPlayers;
     double pcPct = (pcPlayers * 100.0) / totalPlayers;
 
-    constexpr int DUEL_BLOCKS = 10;
-    int consoleDuelBlocks = qRound((consolePct / 100.0) * DUEL_BLOCKS);
-    if (consoleDuelBlocks == 0 && consolePct > 0) consoleDuelBlocks = 1;
-    if (consoleDuelBlocks == DUEL_BLOCKS && pcPct > 0) consoleDuelBlocks = DUEL_BLOCKS - 1;
-
-    QString duelBar;
-    for (int i = 0; i < DUEL_BLOCKS; ++i)
-        duelBar += (i < consoleDuelBlocks) ? "🟦" : "🟧";
-
     return QString(
         "📊 <b>ПЛАТФОРМЫ · DESTINY 2</b>\n"
         "🕒 <code>%1</code>\n\n"
-        "<blockquote>%2\n"
-        "%3</blockquote>\n\n"
-        "<blockquote><b>Консоли vs ПК</b>\n"
-        "%4\n"
-        "🎮 <b>Консоли</b> — %5\n"
-        "💻 <b>ПК</b> — %6</blockquote>\n\n"
+        "<blockquote>%2</blockquote>\n\n"
+        "<blockquote><b>Консоли vs ПК</b>\n\n"
+        "🎮 <b>Консоли</b> — %3\n"
+        "%4\n\n"
+        "💻 <b>ПК</b> — %5\n"
+        "%6</blockquote>\n\n"
         "<i>📈 Popularity.report (30 дней) · ±5%</i>\n"
         "<i>⚠️ Данные оценочные, воспринимайте осторожно</i>"
-    ).arg(timeStr, spectrumBar, detailLines, duelBar, formatPct(consolePct), formatPct(pcPct));
+    ).arg(timeStr,
+          detailLines,
+          formatPct(consolePct),
+          formatProgressBar(consolePct, BAR_WIDTH),
+          formatPct(pcPct),
+          formatProgressBar(pcPct, BAR_WIDTH));
 }
 
 
