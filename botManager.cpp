@@ -78,7 +78,7 @@ BotManager::BotManager(TelegramClient* tg, SteamApi* steam, PopularityApi* popul
     connect(m_tg, &TelegramClient::messageReceived, this, &BotManager::onNewMessage);
     connect(m_tg, &TelegramClient::callbackQueryReceived, this, &BotManager::handleCallbackQuery);
     connect(m_steam, &SteamApi::playersDataReady, this, &BotManager::onSteamDataReady);
-    connect(m_popularity, &PopularityApi::popularityDataReady, this, &BotManager::onPopularityDataReady);
+    connect(m_popularity, &PopularityApi::liveStatsReady, this, &BotManager::onPopularityLiveStatsReady);
 
     connect(m_popularity, &PopularityApi::platformDistributionReceived,
             this, &BotManager::onPlatformDistributionDataReady);
@@ -309,11 +309,11 @@ void BotManager::fetchAndBroadcast(const RequestContext& context)
     {
         if (!Config::POPULARITY_API_KEY.isEmpty())
         {
-            m_popularity->requestCrossPlatformPlayer(Config::DESTINY_SLUG, m_requestCounter);
+            m_popularity->requestLiveStats(m_requestCounter);
         }
         else
         {
-            onPopularityDataReady(-1, "", Config::DESTINY_SLUG, m_requestCounter);
+            onPopularityLiveStatsReady(PopularityLiveStats{}, "", m_requestCounter);
         }
     }
 }
@@ -366,18 +366,18 @@ void BotManager::onSteamDataReady(const QMap<int, int>& data, const QString& err
     }
 }
 
-void BotManager::onPopularityDataReady(int players, const QString& error, QString gameSlug, int requestId)
+void BotManager::onPopularityLiveStatsReady(const PopularityLiveStats& stats, const QString& error, int requestId)
 {
     if (m_pendingRequests.contains(requestId) &&
         m_pendingRequests[requestId].type == RequestContext::RequestType::PlayerCount)
     {
-        m_popularityCache[requestId] = players;
+        m_popularityCache[requestId] = stats;
         m_popErrorCache[requestId] = error;
         checkAndSend(requestId);
     }
     else
     {
-        qDebug() << "[BotManager] Ignoring Popularity data for non-PlayerCount request" << requestId;
+        qDebug() << "[BotManager] Ignoring Popularity live stats for non-PlayerCount request" << requestId;
     }
 }
 
@@ -446,15 +446,17 @@ void BotManager::sendReport(int requestId)
     RequestContext ctx = m_pendingRequests[requestId];
     auto steamData = m_steamCache.take(requestId);
     
-    // Ensure we use -1 if the result is missing from cache
-    int popData = m_popularityCache.contains(requestId) ? m_popularityCache.take(requestId) : -1;
+    // Ensure we use default empty stats if the result is missing from cache
+    const PopularityLiveStats popStats = m_popularityCache.contains(requestId)
+        ? m_popularityCache.take(requestId)
+        : PopularityLiveStats{};
 
     QString steamErr = m_steamErrorCache.take(requestId);
     QString popErr = m_popErrorCache.take(requestId);
 
     if (ctx.chatId != 0)
     {
-        QString report = formatReport(steamData, steamErr, popData, popErr);
+        QString report = formatReport(steamData, steamErr, popStats, popErr);
         QJsonObject replyMarkup = buildInlineKeyboard(requestId);
 
         m_tg->sendMessage(ctx.chatId, report, ctx.topicId, replyMarkup);
@@ -488,16 +490,19 @@ void BotManager::sendShortReport(int requestId)
 }
 
 QString BotManager::formatReport(const QMap<int, int>& steamData, const QString& steamError,
-                                 int destinyAllPlatforms, const QString& popError)
+                                 const PopularityLiveStats& popStats, const QString& popError)
 {
+    Q_UNUSED(popError);
     QTimeZone tz(Config::KYIV_TIMEZONE.toUtf8());
     QString timeStr = QDateTime::currentDateTimeUtc().toTimeZone(tz).toString("HH:mm · dd.MM.yyyy");
 
     bool isRecentReset = isDestiny2ResetRecent();
     QString resetNote = isRecentReset ? "\n🔴 <b>Внимание:</b> недавно был рисет!" : "";
 
+    const bool hasDestinyGlobal = popStats.isValid();
+
     QString d2Section;
-    if (!steamError.isEmpty() && !popError.isEmpty())
+    if (!steamError.isEmpty() && !hasDestinyGlobal)
     {
         d2Section = QString(
             "<blockquote>🎮 <b>DESTINY 2</b>\n"
@@ -518,14 +523,21 @@ QString BotManager::formatReport(const QMap<int, int>& steamData, const QString&
             d2Section += QStringLiteral("• Steam Live: <code>Error</code>\n");
         }
 
-        if (popError.isEmpty() && destinyAllPlatforms >= 0)
+        d2Section += popStats.hasPastHour()
+            ? QString("• Global Past Hour: ~%1\n").arg(formatCount(popStats.pastHourPlayers))
+            : QStringLiteral("• Global Past Hour: <code>N/A</code>\n");
+
+        d2Section += popStats.hasPeak24h()
+            ? QString("• Global 24h Peak: ~%1\n").arg(formatCount(popStats.peak24h))
+            : QStringLiteral("• Global 24h Peak: <code>N/A</code>\n");
+
+        d2Section += popStats.hasPeak7d()
+            ? QString("• Global 7d Peak: ~%1").arg(formatCount(popStats.peak7d))
+            : QStringLiteral("• Global 7d Peak: <code>N/A</code>");
+
+        if (hasDestinyGlobal)
         {
-            d2Section += QString("• Global 24h: ~%1\n").arg(formatCount(destinyAllPlatforms));
-            d2Section += QStringLiteral("<i>PS · Xbox · PC · Epic</i>");
-        }
-        else
-        {
-            d2Section += QStringLiteral("• Global 24h: <code>N/A</code>");
+            d2Section += QStringLiteral("\n<i>PS · Xbox · PC · Epic</i>");
         }
 
         d2Section += resetNote;
@@ -569,9 +581,8 @@ QString BotManager::formatReport(const QMap<int, int>& steamData, const QString&
         "🕒 <code>%1</code> · <a href=\"%2\">Bungie.net</a>\n\n"
         "%3\n\n"
         "%4\n\n"
-        "<i>📈 Popularity.report (24ч)</i>\n"
-        "<i>⚠️ Данные оценочные, воспринимайте осторожно</i>\n"
-        "<i>⏱ Кнопки ниже активны 5 минут</i>"
+        "<i>📈 Popularity.report</i>\n"
+        "<i>⚠️ Данные оценочные, воспринимайте осторожно</i>"
     ).arg(timeStr, Config::BUNGIE_PREVIEW_URL, d2Section, marSection);
 }
 

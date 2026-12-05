@@ -5,6 +5,8 @@
 #include <QJsonArray>
 #include <QDateTime>
 #include <QDebug>
+#include <cmath>
+#include <limits>
 
 PopularityApi::PopularityApi(QObject* parent)
     : QObject(parent)
@@ -38,7 +40,7 @@ QNetworkRequest PopularityApi::createRequest(const QUrl& url)
     return request;
 }
 
-bool PopularityApi::validateJsonResponse(QNetworkReply* reply, QJsonDocument& doc, QString& error)
+bool PopularityApi::validateReply(QNetworkReply* reply, QByteArray& data, QString& error)
 {
     if (reply->error() != QNetworkReply::NoError)
     {
@@ -53,63 +55,208 @@ bool PopularityApi::validateJsonResponse(QNetworkReply* reply, QJsonDocument& do
         return false;
     }
 
-    QByteArray data = reply->readAll();
-    doc = QJsonDocument::fromJson(data);
-    if (doc.isNull())
+    data = reply->readAll();
+    return true;
+}
+
+qint64 PopularityApi::roundedNowMs(qint64 nowMs)
+{
+    const qint64 ts = (nowMs >= 0) ? nowMs : QDateTime::currentMSecsSinceEpoch();
+    return (ts / CACHE_BUCKET_MS) * CACHE_BUCKET_MS;
+}
+
+int PopularityApi::parsePastHourResponse(const QByteArray& data, QString& error)
+{
+    // /now/pasthour returns a bare JSON number (e.g. "25874"), which QJsonDocument rejects in Qt 6
+    const QByteArray trimmed = data.trimmed();
+    bool ok = false;
+    const double val = trimmed.toDouble(&ok);
+    if (!ok || !std::isfinite(val) || val < 0.0 || val > static_cast<double>(std::numeric_limits<int>::max()))
     {
-        error = "Invalid JSON format from Popularity.report";
+        error = "Invalid pasthour player count from Popularity.report";
+        return -1;
+    }
+
+    return static_cast<int>(std::lround(val));
+}
+
+bool PopularityApi::parseHourlyPeaks(const QByteArray& data, qint64 beforeMs, int& peak24h, int& peak7d, QString& error)
+{
+    peak24h = -1;
+    peak7d = -1;
+
+    const QJsonDocument doc = QJsonDocument::fromJson(data);
+    if (doc.isNull() || !doc.isArray() || doc.array().isEmpty())
+    {
+        error = "Invalid hourly JSON format from Popularity.report";
+        return false;
+    }
+
+    constexpr qint64 MS_PER_HOUR = 60LL * 60 * 1000;
+    const qint64 cutoff24hMs = beforeMs - 24LL * MS_PER_HOUR;
+    const qint64 cutoff7dMs = beforeMs - 7LL * 24LL * MS_PER_HOUR;
+
+    int max24h = -1;
+    int max7d = -1;
+    bool found24h = false;
+    bool found7d = false;
+
+    const QJsonArray entries = doc.array();
+    for (const QJsonValue& val : entries)
+    {
+        if (!val.isObject())
+            continue;
+
+        const QJsonObject obj = val.toObject();
+        const QDateTime dt = QDateTime::fromString(obj["date"].toString(), Qt::ISODate);
+        if (!dt.isValid())
+            continue;
+
+        if (!obj["players"].isDouble())
+            continue;
+
+        const double rawPlayers = obj["players"].toDouble();
+        if (!std::isfinite(rawPlayers) || rawPlayers < 0.0 || rawPlayers > static_cast<double>(std::numeric_limits<int>::max()))
+            continue;
+
+        const int players = static_cast<int>(std::lround(rawPlayers));
+
+        const qint64 tsMs = dt.toMSecsSinceEpoch();
+        if (tsMs > cutoff24hMs && (!found24h || players > max24h))
+        {
+            max24h = players;
+            found24h = true;
+        }
+        if (tsMs > cutoff7dMs && (!found7d || players > max7d))
+        {
+            max7d = players;
+            found7d = true;
+        }
+    }
+
+    if (found24h)
+        peak24h = max24h;
+    if (found7d)
+        peak7d = max7d;
+
+    if (!found24h && !found7d)
+    {
+        error = "Popularity hourly API returned no recent data";
         return false;
     }
 
     return true;
 }
 
-void PopularityApi::requestCrossPlatformPlayer(const QString& gameSlug, int requestId)
+void PopularityApi::requestLiveStats(int requestId)
 {
-    QUrl url(Config::POPULARITY_API_URL);
-    QNetworkRequest request = createRequest(url);
+    const qint64 beforeMs = roundedNowMs();
 
-    QNetworkReply* reply = m_net.get(request);
-    reply->setProperty("requestId", requestId);
-    reply->setProperty("gameSlug", gameSlug);
-    connect(reply, &QNetworkReply::finished, this, &PopularityApi::onPopularityReplyFinished);
+    PendingLiveRequest state;
+    state.beforeMs = beforeMs;
+    state.pendingReplies = 2;
+    m_pendingLiveRequests.insert(requestId, state);
+
+    const QUrl pastHourUrl(QString("%1/now/pasthour?after=0&before=%2")
+                               .arg(Config::POPULARITY_API_BASE_URL)
+                               .arg(beforeMs));
+    QNetworkReply* pastHourReply = m_net.get(createRequest(pastHourUrl));
+    pastHourReply->setProperty("requestId", requestId);
+    connect(pastHourReply, &QNetworkReply::finished, this, &PopularityApi::onPastHourReplyFinished);
+
+    const QUrl hourlyUrl(QString("%1/now/hourly?after=0&before=%2")
+                             .arg(Config::POPULARITY_API_BASE_URL)
+                             .arg(beforeMs));
+    QNetworkReply* hourlyReply = m_net.get(createRequest(hourlyUrl));
+    hourlyReply->setProperty("requestId", requestId);
+    connect(hourlyReply, &QNetworkReply::finished, this, &PopularityApi::onHourlyReplyFinished);
 }
 
-void PopularityApi::onPopularityReplyFinished()
+void PopularityApi::onPastHourReplyFinished()
 {
     auto* reply = qobject_cast<QNetworkReply*>(sender());
     if (!reply)
         return;
 
-    int requestId = reply->property("requestId").toInt();
-    QString gameSlug = reply->property("gameSlug").toString();
-
-    QString error;
-    int players = -1;
-    QJsonDocument doc;
-
-    if (validateJsonResponse(reply, doc, error))
+    const int requestId = reply->property("requestId").toInt();
+    if (!m_pendingLiveRequests.contains(requestId))
     {
-        if (!doc.isArray() || doc.array().isEmpty())
-        {
-            error = "Invalid data format from Popularity.report";
-        }
-        else
-        {
-            QJsonObject latest = doc.array().last().toObject();
-            if (latest.contains("players") && latest["players"].isDouble())
-            {
-                players = static_cast<int>(latest["players"].toDouble());
-            }
-            else
-            {
-                error = "Popularity API did not return players field";
-            }
-        }
+        reply->deleteLater();
+        return;
+    }
+
+    PendingLiveRequest& state = m_pendingLiveRequests[requestId];
+    QByteArray data;
+    QString err;
+    if (validateReply(reply, data, err))
+    {
+        const int pastHour = parsePastHourResponse(data, err);
+        if (pastHour >= 0)
+            state.stats.pastHourPlayers = pastHour;
+        else if (!err.isEmpty())
+            state.errors.append(QString("pasthour: %1").arg(err));
+    }
+    else
+    {
+        state.errors.append(QString("pasthour: %1").arg(err));
     }
 
     reply->deleteLater();
-    emit popularityDataReady(players, error, gameSlug, requestId);
+    state.pendingReplies--;
+    if (state.pendingReplies <= 0)
+        finalizeLiveRequest(requestId);
+}
+
+void PopularityApi::onHourlyReplyFinished()
+{
+    auto* reply = qobject_cast<QNetworkReply*>(sender());
+    if (!reply)
+        return;
+
+    const int requestId = reply->property("requestId").toInt();
+    if (!m_pendingLiveRequests.contains(requestId))
+    {
+        reply->deleteLater();
+        return;
+    }
+
+    PendingLiveRequest& state = m_pendingLiveRequests[requestId];
+    QByteArray data;
+    QString err;
+    if (validateReply(reply, data, err))
+    {
+        int peak24h = -1;
+        int peak7d = -1;
+        if (parseHourlyPeaks(data, state.beforeMs, peak24h, peak7d, err))
+        {
+            state.stats.peak24h = peak24h;
+            state.stats.peak7d = peak7d;
+        }
+        else if (!err.isEmpty())
+        {
+            state.errors.append(QString("hourly: %1").arg(err));
+        }
+    }
+    else
+    {
+        state.errors.append(QString("hourly: %1").arg(err));
+    }
+
+    reply->deleteLater();
+    state.pendingReplies--;
+    if (state.pendingReplies <= 0)
+        finalizeLiveRequest(requestId);
+}
+
+void PopularityApi::finalizeLiveRequest(int requestId)
+{
+    const PendingLiveRequest state = m_pendingLiveRequests.take(requestId);
+    const QString combinedError = state.errors.join("; ");
+    if (!combinedError.isEmpty())
+    {
+        qWarning() << "[PopularityApi] Live stats errors for request" << requestId << ":" << combinedError;
+    }
+    emit liveStatsReady(state.stats, combinedError, requestId);
 }
 
 void PopularityApi::requestPlatformDistribution(int requestId)

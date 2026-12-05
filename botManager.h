@@ -60,7 +60,7 @@ private slots:
 
     // --- Event Handlers: API Callbacks ---
     void onSteamDataReady(const QMap<int, int>& data, const QString& error, int requestId);
-    void onPopularityDataReady(int players, const QString& error, QString gameSlug, int requestId);
+    void onPopularityLiveStatsReady(const PopularityLiveStats& stats, const QString& error, int requestId);
     void onPlatformDistributionDataReady(const QMap<PlatformCategory, int>& platformStats, int requestId);
 
     // --- Event Handlers: Scheduler ---
@@ -74,7 +74,7 @@ private:
     // --- Response Generators: Player Count ---
     void sendReport(int requestId);
     QString formatReport(const QMap<int, int>& steamData, const QString& steamError,
-                         int destinyAllPlatforms, const QString& popError);
+                         const PopularityLiveStats& popStats, const QString& popError);
     QJsonObject buildInlineKeyboard(int requestId);
 
     // --- Response Generators: Short Stats ---
@@ -120,7 +120,7 @@ private:
 
     // --- Caches ---
     QMap<int, QMap<int, int>> m_steamCache;
-    QMap<int, int> m_popularityCache;
+    QMap<int, PopularityLiveStats> m_popularityCache;
     QMap<int, QString> m_steamErrorCache;
     QMap<int, QString> m_popErrorCache;
 

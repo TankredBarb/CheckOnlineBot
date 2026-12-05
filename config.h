@@ -18,9 +18,7 @@ namespace Config
 
     // --- Popularity Report API (Destiny 2 ONLY) ---
     inline const QString POPULARITY_API_KEY = qEnvironmentVariable("POPULARITY_API_KEY", "");
-    inline const QString POPULARITY_API_URL = "https://api.popularity.report/general";
-    static inline QString POPULARITY_API_BASE_URL = "https://api.popularity.report";
-    inline const QString DESTINY_SLUG = "destiny-2";
+    inline const QString POPULARITY_API_BASE_URL = "https://api.popularity.report";
 
     // --- Headers to mimic browser (required by Popularity API) ---
     inline const QString USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36";
